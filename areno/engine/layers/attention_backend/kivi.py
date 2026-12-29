@@ -322,9 +322,41 @@ def dequantize_blocks(cache: KiviKVCache, block_ids: torch.Tensor, length: int) 
     v = v + cache.v_zero[block_ids].float().repeat_interleave(group, dim=3)
 
     def token_major(x: torch.Tensor) -> torch.Tensor:
-        return x.permute(0, 2, 1, 3).reshape(-1, x.shape[1], x.shape[3])[:length].to(cache.k_ring.dtype)
+        values = x.permute(0, 2, 1, 3).reshape(-1, x.shape[1], x.shape[3])[:length]
+        if cache.k_ring.dtype == torch.float16:
+            # Rounding a finite scale to FP16 can reconstruct 65536 at the largest code.
+            limit = torch.finfo(torch.float16).max
+            values.clamp_(-limit, limit)
+        return values.to(cache.k_ring.dtype)
 
     return token_major(k), token_major(v)
+
+
+def _supports_fp16_paged_prefix(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cache: KiviKVCache, meta: InferMeta, plan: _PrefillPlan
+) -> bool:
+    """Limit native FP16 prefix tiles to the T4 geometry, without reading device values."""
+    cu, prefix, table = meta.cu_seqlens, meta.cache_seqlens, meta.block_table
+    rows = len(plan.rows)
+    return (
+        q.dtype == torch.float16
+        and q.shape[-1] == cache.head_dim == 128
+        and k.shape == v.shape == (q.shape[0], cache.num_kv_heads, 128)
+        and 0 < cache.num_kv_heads <= q.shape[1]
+        and q.shape[1] % cache.num_kv_heads == 0
+        and all(t.dtype == q.dtype and t.device == q.device for t in (k, v, cache.k_ring, cache.v_ring))
+        and cu is not None
+        and prefix is not None
+        and table is not None
+        and cu.dtype == prefix.dtype == table.dtype == torch.int32
+        and cu.device == prefix.device == table.device == q.device
+        and cu.shape == (rows + 1,)
+        and prefix.shape == (rows,)
+        and table.ndim == 2
+        and table.shape[0] == rows
+        and all(old >= 0 and 0 < n <= table.shape[1] * cache.block_size - old for _, n, old, _ in plan.rows)
+        and torch.cuda.get_device_capability(q.device) == (7, 5)
+    )
 
 
 def _paged_prefix_attention(
@@ -338,7 +370,7 @@ def _paged_prefix_attention(
 
     ``rows`` holds each row's full keys and values (dequantized prefix, ring
     residue, fresh tokens). They are laid out in temporary pages so the tiled
-    kernel the BF16 cache uses for a chunk after a cached prefix runs on them.
+    kernel can attend a chunk after a cached prefix without expanding GQA heads.
     """
 
     from areno.accel.kernels.native_attention import tiled_forward
@@ -458,8 +490,10 @@ class KiviInferBackend(nn.Module):
         if (
             use_native_attention(self.attn_backend, q)
             and q.is_cuda
-            and q.dtype == torch.bfloat16
-            and q.shape[-1] in TILED_HEAD_DIMS
+            and (
+                (q.dtype == torch.bfloat16 and q.shape[-1] in TILED_HEAD_DIMS)
+                or _supports_fp16_paged_prefix(q, k, v, cache, meta, plan)
+            )
         ):
             return _paged_prefix_attention(q, rows, meta, cache.block_size, scale)
         return torch.cat(

@@ -44,7 +44,8 @@ regular attention backend, after which completed groups are quantized. A
 prefill chunk that extends an already cached sequence (chunked prefill or a
 multi-turn continuation) reads the cached prefix through a bounded per-row
 dequantization, then attends with the backend's dense kernel; on the native
-backend with BF16 that is the paged kernel the model-dtype cache uses for the
+backend with BF16, or with FP16 ``head_dim = 128`` on tested Turing
+(``sm_75``) GPUs, that is the paged kernel the model-dtype cache uses for the
 same case. Decode runs a fused kernel that dequantizes paged tiles in
 registers and never materializes a model-dtype copy of the cache.
 
@@ -124,15 +125,77 @@ and size, for example
 ``KIVI KV cache: dtype=kivi4 group_size=32 residual_length=128 blocks=1281 slots=129 bytes=14120386560``.
 A run without that line used the model-dtype cache.
 
+FP16 and Turing (T4 / sm_75) behavior
+-------------------------------------
+
+Because KIVI stores FP16 scales and zeros, rounding a scale up for finite
+extreme inputs (``[-65504, 65504]``) can reconstruct ``65536`` in FP32 at the
+largest quantization code (``3 * 43680 - 65504`` for 2-bit and
+``15 * 8736 - 65504`` for 4-bit). Narrowing that value directly to FP16
+overflows to ``inf`` and propagates ``NaN`` through attention. When the cache
+ring dtype is ``torch.float16``, both ``dequantize_blocks`` and the Triton
+decode kernel clamp reconstructed quantized K/V values to ``[-65504, 65504]``
+before narrowing; BF16 paths are unchanged.
+
+On the native attention backend, FP16 cached-prefix prefill enables
+``_paged_prefix_attention`` only for the tested ``sm_75`` (Tesla T4),
+``head_dim = 128``, valid GQA, matching device/dtype, and ``int32`` prefix and
+block-table geometry; all other shapes keep the per-row tail path.
+
+Measured on a single **Tesla T4** (``sm_75``, 14.56 GiB VRAM, 48 KiB shared
+memory/block, Linux x86_64, PyTorch ``2.11.0+cu130``, Triton ``3.6.0``) with
+FP16, ``head_dim = 128``, ``G = 32``, and ``R = 128`` (``Qwen3-0.6B`` loaded
+from ModelScope with a temporary FP16 ``config.json``):
+
+.. list-table:: Single-T4 FP16 before/after summary (``M+P`` vs ``M+P+patch``)
+   :header-rows: 1
+
+   * - Workload
+     - Baseline (``M+P``)
+     - Patched (``M+P+patch``)
+     - Notes
+   * - Extreme K/V reads (2/4-bit, raw FP32 ``65536``)
+     - Non-finite (``inf`` / ``NaN``) in all 4 cases
+     - Finite (``65504.0``) in all 4 cases
+     - K max abs err ``0.0``; V ``<= 0.115`` (``~2.8e-4`` rel)
+   * - Operator ``700 + 333`` prefix, ``kivi2`` (``Hq=16, Hkv=8``)
+     - ``70.584 ms`` CUDA, ``67.69 MiB`` peak (tail path)
+     - ``33.172 ms`` CUDA, ``54.71 MiB`` peak (paged path)
+     - ``2.13x`` faster, ``-19.2%`` peak, rel err ``2.45e-4``
+   * - Operator ``700 + 333`` prefix, ``kivi4`` (``Hq=16, Hkv=8``)
+     - ``70.363 ms`` CUDA, ``76.24 MiB`` peak (tail path)
+     - ``32.688 ms`` CUDA, ``63.48 MiB`` peak (paged path)
+     - ``2.15x`` faster, ``-16.7%`` peak, rel err ``3.52e-4``
+   * - ``Qwen3-0.6B`` ``700 + 333`` chunk, ``kivi2`` (28 layers)
+     - ``7688.29 ms`` CUDA, ``1534.14 MiB`` peak, ``66.5 MiB`` KV
+     - ``6650.37 ms`` CUDA, ``1522.86 MiB`` peak, ``66.5 MiB`` KV
+     - ``-13.5%`` vs baseline, ``-11.8%`` vs ``auto`` (``7536.41 ms``)
+   * - ``Qwen3-0.6B`` ``700 + 333`` chunk, ``kivi4`` (28 layers)
+     - ``7944.82 ms`` CUDA, ``1555.14 MiB`` peak, ``87.5 MiB`` KV
+     - ``6663.33 ms`` CUDA, ``1543.86 MiB`` peak, ``87.5 MiB`` KV
+     - ``-16.1%`` vs baseline, ``-11.6%`` vs ``auto`` (``1632.80 MiB`` peak, ``168.0 MiB`` KV)
+
+On the same T4 environment, ``pytest tests/test_kivi_kv_cache_cuda.py -k fp16 -rs``
+passed ``10/10`` (``0`` skipped), including scheduled prefill and eager vs.
+CUDA-graph decode parity on a small FP16 ``qwen3`` (``D = 128``) model, and
+the focused CPU suite passed ``237/237``.
+
+**Uncovered conditions:** BF16 hardware regressions were not executed on T4
+and still require a BF16-capable GPU; the FP16 paged-prefix gate does not
+cover non-``sm_75`` GPUs, head dimensions other than 128, or model families
+outside ``qwen3``.
+
 Validation
 ----------
 
 ``tests/test_kivi_kv_cache_cpu.py`` covers configuration, fallbacks, residual
-bookkeeping and prefill planning. ``tests/test_kivi_kv_cache_cuda.py`` compares
+bookkeeping, prefill planning, FP16 saturation vs. BF16 preservation, and FP16
+prefix dispatch guards. ``tests/test_kivi_kv_cache_cuda.py`` compares
 the kernels with an independent PyTorch reference: stored codes and metadata,
 decode attention on the same quantized tensors at BF16 tolerance for 1024,
-4096 and 8192 cached tokens across residual boundaries, chunked prefill, slot
-reuse, CUDA graph replay, storage release on clear and cache size.
+4096 and 8192 cached tokens across residual boundaries, chunked prefill, FP16
+extreme reads and scheduled Qwen3 CUDA-graph replay, slot reuse, storage
+release on clear and cache size.
 ``examples/kivi/README.md`` reports memory, decode speed, generation quality,
 long-context rollouts and a three-seed GSPO comparison against the
 model-dtype cache, with the harnesses in ``examples/kivi/`` that produce them.

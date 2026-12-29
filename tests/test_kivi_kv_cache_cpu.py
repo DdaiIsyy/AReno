@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import warnings
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from areno.engine.config import ModelConfig, RuntimeConfig
+from areno.engine.layers.attention_backend import kivi
 from areno.engine.layers.attention_backend.kivi import (
+    KiviInferBackend,
+    KiviKVCache,
     KiviSpec,
     _build_prefill_plan,
+    dequantize_blocks,
     unpack_codes,
     validate_kivi_geometry,
 )
@@ -123,6 +128,116 @@ def test_runtime_config_defaults_to_model_dtype_cache():
     runtime = RuntimeConfig()
     assert runtime.kv_cache_dtype == "auto"
     assert (runtime.kivi_group_size, runtime.kivi_residual_length) == (32, 128)
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fp16_dequantization_saturates_only_on_narrowing(bits: int, dtype: torch.dtype) -> None:
+    cache = KiviKVCache.allocate(
+        KiviSpec(bits, 32, 128),
+        num_blocks=1,
+        block_size=256,
+        num_slots=1,
+        num_kv_heads=1,
+        head_dim=128,
+        dtype=dtype,
+        device=torch.device("cpu"),
+    )
+    limit = torch.finfo(torch.float16).max
+    # Each K channel spans the endpoints over tokens, each V group over channels.
+    scale = torch.tensor(2 * limit / ((1 << bits) - 1), dtype=torch.float16)
+    assert float(scale) * ((1 << bits) - 1) - limit == 65536
+    cache.k_codes.fill_(255)
+    cache.k_codes[:, :, 0].zero_()
+    cache.v_codes.fill_(255)
+    cache.v_codes[..., :: 32 * bits // 8] = 0
+    for scales, zeros in ((cache.k_scale, cache.k_zero), (cache.v_scale, cache.v_zero)):
+        scales.fill_(scale)
+        zeros.fill_(-limit)
+    # Keep one constant key channel and one constant value group.
+    cache.k_scale[..., -1] = cache.v_scale[..., -1] = 0
+    cache.k_zero[..., -1] = cache.v_zero[..., -1] = 0.5
+    if dtype == torch.bfloat16:
+        # 65504 and 65536 round to the same BF16 value. A wider group catches accidental clamping.
+        cache.k_scale[..., 1] = cache.v_scale[..., 1] = 32768
+        cache.k_zero[..., 1] = cache.v_zero[..., 1] = 0
+    k, v = dequantize_blocks(cache, torch.tensor([0]), 32)
+    assert k.shape == v.shape == (32, 1, 128)
+    assert k.dtype == v.dtype == dtype
+    assert torch.isfinite(k).all() and torch.isfinite(v).all()
+    upper = 65504 if dtype == torch.float16 else 65536
+    assert k[1, 0, 0] == v[0, 0, 8] == upper
+    assert k[0, 0, 0] == v[0, 0, 0] == torch.tensor(-limit, dtype=dtype)
+    assert (k[..., -1] == 0.5).all() and (v[..., -32:] == 0.5).all()
+    if dtype == torch.bfloat16:
+        assert k[1, 0, 1] == v[0, 0, 40] == 32768 * ((1 << bits) - 1)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("t4", True),
+        ("bf16", True),
+        ("cpu", False),
+        ("flash", False),
+        ("ampere", False),
+        ("mixed_dtype", False),
+        ("wrong_device", False),
+        ("head_dim", False),
+        ("gqa", False),
+        ("prefix_dtype", False),
+        ("table_dtype", False),
+        ("offset_dtype", False),
+        ("table_shape", False),
+    ],
+)
+def test_fp16_mixed_prefix_dispatch(case: str, expected: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Execute the real host planner and prefix assembly. Only mock device metadata
+    # and the two numerical endpoints so CPU collection never needs Triton.
+    dtype = torch.bfloat16 if case == "bf16" else torch.float16
+    dim = 64 if case == "head_dim" else 128
+    cache = KiviKVCache.allocate(
+        KiviSpec(2, 32, 128),
+        num_blocks=2,
+        block_size=256,
+        num_slots=2,
+        num_kv_heads=2,
+        head_dim=dim,
+        dtype=dtype,
+        device=torch.device("cpu"),
+    )
+    meta = InferMeta(
+        mode="prefill",
+        cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32),
+        max_seqlen=3,
+        cache_seqlens=torch.tensor([0, 92], dtype=torch.int32),
+        block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+        recurrent_slots=torch.tensor([0, 1]),
+    )
+    plan = _build_prefill_plan(meta, cache.spec, 256, torch.device("cpu"))
+    if case == "wrong_device":
+        meta.block_table = meta.block_table.to("meta")
+    elif case == "table_shape":
+        meta.block_table = meta.block_table.flatten()
+    elif case == "prefix_dtype":
+        meta.cache_seqlens = meta.cache_seqlens.long()
+    elif case == "table_dtype":
+        meta.block_table = meta.block_table.long()
+    elif case == "offset_dtype":
+        meta.cu_seqlens = meta.cu_seqlens.long()
+    q = torch.zeros(5, 3 if case == "gqa" else 4, dim, dtype=dtype)
+    k = torch.zeros(5, 2, dim, dtype=dtype)
+    v = k.float() if case == "mixed_dtype" else k
+    backend = KiviInferBackend("flash" if case == "flash" else "native")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", case != "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0) if case == "ampere" else (7, 5))
+    with (
+        patch.object(kivi, "_paged_prefix_attention", return_value=q) as paged,
+        patch.object(backend, "_causal_tail_attention", side_effect=lambda query, *args: query) as tail,
+    ):
+        backend._prefix_attention(q, k, v, cache, meta, plan, dim**-0.5)
+    assert paged.call_count == int(expected)
+    assert tail.call_count == (0 if expected else 2)
 
 
 @pytest.mark.parametrize(

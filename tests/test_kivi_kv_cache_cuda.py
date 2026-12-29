@@ -8,6 +8,7 @@ documented packing layout; it does not reuse areno's kernels or helpers.
 from __future__ import annotations
 
 from importlib.util import find_spec
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -126,8 +127,10 @@ def ref_tail_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, query_
 class Sequence:
     """One sequence's full-precision history plus its cache coordinates."""
 
-    def __init__(self, num_kv_heads: int, slot: int, block_row: torch.Tensor):
-        self.k = torch.empty(0, num_kv_heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    def __init__(
+        self, num_kv_heads: int, slot: int, block_row: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+    ) -> None:
+        self.k = torch.empty(0, num_kv_heads, HEAD_DIM, device="cuda", dtype=dtype)
         self.v = torch.empty_like(self.k)
         self.slot = slot
         self.block_row = block_row
@@ -137,7 +140,9 @@ class Sequence:
         self.v = torch.cat([self.v, v])
 
 
-def make_cache(spec: KiviSpec, *, num_blocks: int, num_slots: int, num_kv_heads: int) -> KiviKVCache:
+def make_cache(
+    spec: KiviSpec, *, num_blocks: int, num_slots: int, num_kv_heads: int, dtype: torch.dtype = torch.bfloat16
+) -> KiviKVCache:
     return KiviKVCache.allocate(
         spec,
         num_blocks=num_blocks,
@@ -145,7 +150,7 @@ def make_cache(spec: KiviSpec, *, num_blocks: int, num_slots: int, num_kv_heads:
         num_slots=num_slots,
         num_kv_heads=num_kv_heads,
         head_dim=HEAD_DIM,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device=torch.device("cuda"),
     )
 
@@ -156,12 +161,12 @@ def make_block_table(rows: int, blocks_per_row: int, generator: torch.Generator)
     return order.view(rows, blocks_per_row).to(device="cuda", dtype=torch.int32)
 
 
-def random_kv(tokens: int, heads: int, generator: torch.Generator) -> torch.Tensor:
+def random_kv(tokens: int, heads: int, generator: torch.Generator, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     x = torch.randn(tokens, heads, HEAD_DIM, generator=generator)
     # Key-like outlier channels make per-channel scales matter.
     x[..., 3] *= 12.0
     x[..., 77] += 6.0
-    return x.to(device="cuda", dtype=torch.bfloat16)
+    return x.to(device="cuda", dtype=dtype)
 
 
 def prefill(backend, cache, seqs, q_tokens, k_tokens, v_tokens, *, chunked: bool):
@@ -399,6 +404,173 @@ def test_chunked_prefill_reads_quantized_prefix(backend, bits):
         error = (out.float() - want).abs().max() / want.abs().max()
         assert error < 1e-2
         assert_state_matches_reference(cache, seq)
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("extreme", ["key", "value"])
+@torch.inference_mode()
+def test_fp16_extreme_quantized_reads(bits: int, extreme: str) -> None:
+    """A finite input can reconstruct to 65536 after the scale is rounded to FP16."""
+    backend = KiviInferBackend("native")
+    spec = KiviSpec(bits=bits, group_size=32, residual_length=128)
+    cache = make_cache(spec, num_blocks=1, num_slots=1, num_kv_heads=2, dtype=torch.float16)
+    seq = Sequence(2, 0, torch.zeros(1, device="cuda", dtype=torch.int32), torch.float16)
+    k = torch.zeros(161, 2, HEAD_DIM, device="cuda", dtype=torch.float16)
+    v = torch.zeros_like(k)
+    q = torch.zeros(161, 4, HEAD_DIM, device="cuda", dtype=torch.float16)
+    if extreme == "key":
+        k[0, :, 0], k[1, :, 0] = -FP16_MAX, FP16_MAX
+        v[1] = 1  # Constant value groups have zero scale.
+        q[..., 0] = 1
+    else:
+        v[0, :, 0], v[0, :, 1] = -FP16_MAX, FP16_MAX  # Uniform attention, zero keys.
+    prefill(backend, cache, [seq], [q], [k], [v], chunked=False)
+    raw_k, raw_v = ref_dequant_stored(cache, seq.block_row, spec.group_size)
+    assert (raw_k if extreme == "key" else raw_v).max() == 65536
+    zeros = torch.zeros_like(k[:1])
+    prefix = prefill(backend, cache, [seq], [q[:1]], [zeros], [zeros], chunked=True)
+    decoded = decode(backend, cache, [seq], q[:1], zeros, zeros)
+    keys = torch.cat([raw_k.clamp(-FP16_MAX, FP16_MAX), seq.k[spec.group_size :].float()])
+    values = torch.cat([raw_v.clamp(-FP16_MAX, FP16_MAX), seq.v[spec.group_size :].float()])
+    for out, length in [(prefix, 162), (decoded, 163)]:
+        assert out.dtype == torch.float16 and torch.isfinite(out).all()
+        want = ref_attention(q[:1], keys[:length], values[:length], HEAD_DIM**-0.5)
+        torch.testing.assert_close(out.float(), want, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("lengths,kv_heads", [([700], 8), ([0, 92, 159, 160, 161, 255, 256, 257], 2)])
+@torch.inference_mode()
+def test_fp16_chunked_prefill(bits: int, lengths: list[int], kv_heads: int) -> None:
+    from areno.engine.layers.attention_backend import kivi
+
+    generator = torch.Generator().manual_seed(31 + bits)
+    spec = KiviSpec(bits=bits, group_size=32, residual_length=128)
+    backend = KiviInferBackend("native")
+    table = make_block_table(len(lengths), 5, generator)
+    cache = make_cache(
+        spec, num_blocks=table.numel(), num_slots=len(lengths), num_kv_heads=kv_heads, dtype=torch.float16
+    )
+    seqs = [Sequence(kv_heads, i, row, torch.float16) for i, row in enumerate(table)]
+
+    def inputs(sizes: list[int], heads: int) -> list[torch.Tensor]:
+        return [random_kv(n, heads, generator, torch.float16) for n in sizes]
+
+    # Leave the zero-prefix row untouched until the mixed continuation.
+    initial = [seq for seq, n in zip(seqs, lengths, strict=True) if n]
+    sizes = [n for n in lengths if n]
+    prefill(
+        backend,
+        cache,
+        initial,
+        inputs(sizes, 2 * kv_heads),
+        inputs(sizes, kv_heads),
+        inputs(sizes, kv_heads),
+        chunked=False,
+    )
+    on_t4 = torch.cuda.get_device_capability() == (7, 5)
+    for sizes in [[333], [1]] if len(seqs) == 1 else [[1, 3, 2, 1, 7, 3, 5, 2]]:
+        queries = inputs(sizes, 2 * kv_heads)
+        with patch.object(kivi, "_paged_prefix_attention", wraps=kivi._paged_prefix_attention) as paged:
+            out = prefill(backend, cache, seqs, queries, inputs(sizes, kv_heads), inputs(sizes, kv_heads), chunked=True)
+        assert paged.call_count == int(on_t4)
+        assert out.dtype == torch.float16 and torch.isfinite(out).all()
+        for seq, q, actual in zip(seqs, queries, out.split(sizes), strict=True):
+            old = len(seq.k) - len(q)
+            quantized = ref_quantized_length(old, spec.residual_length, spec.group_size)
+            k_prefix, v_prefix = ref_dequant_stored(cache, seq.block_row, quantized)
+            keys = torch.cat([k_prefix.half(), seq.k[quantized:]])
+            values = torch.cat([v_prefix.half(), seq.v[quantized:]])
+            scale = HEAD_DIM**-0.5
+            if on_t4 and old:
+                assert torch.equal(actual, dense_tail_attention("native", q, keys, values, old, scale))
+            want = ref_tail_attention(q, keys, values, old, scale)
+            assert (actual.float() - want).abs().max() < 1e-2 * want.abs().max()
+            assert_state_matches_reference(cache, seq)
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+@torch.inference_mode()
+def test_fp16_qwen3_scheduled_prefill_and_graph_reuse(bits: int) -> None:
+    """Use a real Qwen3 adapter and scheduler with seeded weights and one live row in a two-row graph."""
+    from areno.engine.config import EngineConfig, ModelConfig, RuntimeConfig
+    from areno.engine.data.rollout_state import InferenceBatchState, payload_to_infer_meta
+    from areno.engine.layers.attention_backend.kivi import attach_kivi_kv_caches
+    from areno.engine.modeling import build_model_on_device
+    from areno.engine.runtime.decode_graph import DecodeGraph
+
+    torch.manual_seed(590)
+    device = torch.device("cuda", torch.cuda.current_device())
+    config = ModelConfig(
+        model_type="qwen3",
+        vocab_size=128,
+        hidden_size=512,
+        intermediate_size=768,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=HEAD_DIM,
+        dtype=torch.float16,
+        max_position_embeddings=512,
+    )
+    runtime = RuntimeConfig(attn_backend="native", compile_model=False, kv_cache_dtype=f"kivi{bits}")
+    engine = EngineConfig(config, devices=[device.index], role="rollout", runtime=runtime)
+    assert runtime.kv_cache_dtype == f"kivi{bits}"
+    model = build_model_on_device(engine, device).eval()
+    spec = KiviSpec(bits, runtime.kivi_group_size, runtime.kivi_residual_length)
+
+    def attach() -> None:
+        attach_kivi_kv_caches(
+            model, spec, num_blocks=5, block_size=BLOCK_SIZE, num_slots=3, device=device, dtype=config.dtype
+        )
+
+    def run(tokens: list[int], graph: DecodeGraph | None = None) -> torch.Tensor:
+        state = InferenceBatchState(
+            [tokens], 2, max_cache_len=512, max_prefill_tokens=192, kv_block_size=BLOCK_SIZE, num_cache_blocks=4
+        )
+        while state.has_pending_prompts:
+            payload = state.build_prefill_payload()
+            assert payload is not None
+            meta = payload_to_infer_meta(payload, device)
+            logits = model(
+                payload["input_ids"].to(device)[None], payload["position_ids"].to(device)[None], infer_meta=meta
+            ).logits_shard
+        outputs = [logits[0, -1].clone()]
+        for step, token in enumerate([11, 17]):
+            ids = torch.tensor([[token]], device=device)
+            pos = torch.tensor([[len(tokens) + step]], device=device)
+            lengths = pos.flatten().int()
+            if graph is None:
+                decode_meta = InferMeta(
+                    mode="decode",
+                    cache_seqlens=lengths,
+                    block_table=meta.block_table,
+                    recurrent_slots=meta.recurrent_slots,
+                )
+                logits = model(ids, pos, infer_meta=decode_meta).logits_shard
+            else:
+                logits = graph.replay_tensors(ids, pos, lengths, meta.block_table, meta.recurrent_slots)
+            outputs.append(logits[0, 0].clone())
+        return torch.stack(outputs)
+
+    # 416 = R + 9G: the first replay flushes a group while the padded row must touch only scratch.
+    tokens = torch.randint(1, config.vocab_size, (416,)).tolist()
+    attach()
+    graph = DecodeGraph(model, 2, 2, 4, 2, device)
+    graph.warmup(iterations=2)
+    graph.capture()
+    eager = run(tokens)
+    run(tokens[::-1])
+    model.reset_kv_caches()
+    replay = run(tokens, graph)
+    assert torch.isfinite(eager).all() and torch.isfinite(replay).all()
+    torch.testing.assert_close(replay, eager, atol=0.005, rtol=0.02)
+    del graph
+    model.clear_kv_caches()
+    assert all(layer.self_attn.kivi_cache is None and layer.self_attn.kivi_backend is None for layer in model.layers)
+    attach()
+    torch.testing.assert_close(run(tokens), eager, atol=0, rtol=0)
+    model.clear_kv_caches()
 
 
 @torch.inference_mode()

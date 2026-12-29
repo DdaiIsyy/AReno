@@ -444,7 +444,12 @@ def _kivi_decode_kernel(
             tl.broadcast_to(v_zero[:, :, None], (BLOCK_N, HEAD_DIM // GROUP, GROUP)), (BLOCK_N, HEAD_DIM)
         )
         v = _unpack(tl.load(v_base + tile_rows * stride_vc_tok + packed[None, :]), BLOCK_N, HEAD_DIM, BITS)
-        m_i, l_i, acc = _attend(q, k, v * v_scale + v_zero, all_valid, m_i, l_i, acc, qk_scale)
+        v = v * v_scale + v_zero
+        if K_RING.dtype.element_ty == tl.float16:
+            # A rounded scale can push a finite endpoint beyond FP16 before the dot.
+            k = tl.minimum(tl.maximum(k, -_FP16_MAX), _FP16_MAX)
+            v = tl.minimum(tl.maximum(v, -_FP16_MAX), _FP16_MAX)
+        m_i, l_i, acc = _attend(q, k, v, all_valid, m_i, l_i, acc, qk_scale)
 
     # Residual tiles from the ring, masked past the newest token.
     for tile in range(tl.maximum(tile_begin, quant_tiles), tile_end):
